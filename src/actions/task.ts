@@ -178,34 +178,6 @@ export async function submitTask(
     throw new Error('Task ID and content are required');
   }
 
-  const taskUnlock = await prisma.taskUnlock.findFirst({
-    where: { taskId, workerId: user.id },
-    include: { task: true },
-  });
-
-  if (!taskUnlock) {
-    throw new Error('You must unlock this task before submitting work');
-  }
-
-  // Progress is tracked on the unlock, not on the shared task row.
-  const unlockStatus = taskUnlock.status as TaskStatus;
-  if (![TaskStatus.UNLOCKED, TaskStatus.IN_PROGRESS].includes(unlockStatus)) {
-    throw new Error('Your submission for this task is already waiting for review');
-  }
-
-  const closedTaskStatuses = [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.DISPUTED];
-  if (closedTaskStatuses.includes(taskUnlock.task.status as TaskStatus)) {
-    throw new Error('This task is no longer accepting work');
-  }
-
-  const pendingSubmission = await prisma.submission.findFirst({
-    where: { taskId, workerId: user.id, status: SubmissionStatus.PENDING },
-  });
-
-  if (pendingSubmission) {
-    throw new Error('You already have a submission waiting for review');
-  }
-
   let attachments: unknown = undefined;
   if (attachmentsStr) {
     try {
@@ -215,9 +187,54 @@ export async function submitTask(
     }
   }
 
+  const UNLOCK_REQUIRED = 'You must unlock this task before submitting work';
+  const ALREADY_PENDING = 'You already have a submission waiting for review';
+
   try {
-    await prisma.$transaction([
-      prisma.submission.create({
+    await prisma.$transaction(async (tx) => {
+      // Lock this worker's unlock row for the whole submission. A second
+      // concurrent submit waits here until the first commits, so the pending
+      // check below cannot let both through: no unique index guards an open
+      // submission, only this row serializes them.
+      const lockedUnlocks = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "TaskUnlock"
+        WHERE "taskId" = ${taskId} AND "workerId" = ${user.id}
+        FOR UPDATE
+      `;
+
+      if (lockedUnlocks.length === 0) {
+        throw new Error(UNLOCK_REQUIRED);
+      }
+
+      const taskUnlock = await tx.taskUnlock.findFirst({
+        where: { taskId, workerId: user.id },
+        include: { task: true },
+      });
+
+      if (!taskUnlock) {
+        throw new Error(UNLOCK_REQUIRED);
+      }
+
+      // Progress is tracked on the unlock, not on the shared task row.
+      const unlockStatus = taskUnlock.status as TaskStatus;
+      if (![TaskStatus.UNLOCKED, TaskStatus.IN_PROGRESS].includes(unlockStatus)) {
+        throw new Error('Your submission for this task is already waiting for review');
+      }
+
+      const closedTaskStatuses = [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.DISPUTED];
+      if (closedTaskStatuses.includes(taskUnlock.task.status as TaskStatus)) {
+        throw new Error('This task is no longer accepting work');
+      }
+
+      const pendingSubmission = await tx.submission.findFirst({
+        where: { taskId, workerId: user.id, status: SubmissionStatus.PENDING },
+      });
+
+      if (pendingSubmission) {
+        throw new Error(ALREADY_PENDING);
+      }
+
+      await tx.submission.create({
         data: {
           taskId,
           workerId: user.id,
@@ -225,21 +242,35 @@ export async function submitTask(
           attachments: attachments as never,
           status: SubmissionStatus.PENDING,
         },
-      }),
-      prisma.taskUnlock.update({
+      });
+
+      await tx.taskUnlock.update({
         where: { id: taskUnlock.id },
         data: { status: TaskStatus.IN_PROGRESS },
-      }),
-      prisma.task.updateMany({
+      });
+
+      await tx.task.updateMany({
         where: {
           id: taskId,
           status: { in: [TaskStatus.PUBLISHED, TaskStatus.VIEWED, TaskStatus.UNLOCKED] },
         },
         data: { status: TaskStatus.IN_PROGRESS },
-      }),
-    ]);
+      });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error) {
     console.error('Task submission error:', error);
+    if (error instanceof Error) {
+      // The checks above run inside the transaction now, so their messages
+      // have to survive the catch to stay readable in the form.
+      if (
+        error.message === UNLOCK_REQUIRED ||
+        error.message === ALREADY_PENDING ||
+        error.message === 'Your submission for this task is already waiting for review' ||
+        error.message === 'This task is no longer accepting work'
+      ) {
+        throw error;
+      }
+    }
     throw new Error('Could not submit your work');
   }
 
@@ -330,10 +361,20 @@ export async function approveTaskSubmission(
         data: { status: TaskStatus.COMPLETED },
       });
 
-      await tx.task.update({
-        where: { id: submission.taskId },
+      // Claim the task itself. Two workers can each have a pending submission
+      // for one task, and only the first approval may close it and pay out, so
+      // the status condition is the claim.
+      const taskClaimed = await tx.task.updateMany({
+        where: {
+          id: submission.taskId,
+          status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED] },
+        },
         data: { status: TaskStatus.COMPLETED, completedAt: new Date() },
       });
+
+      if (taskClaimed.count === 0) {
+        throw new Error('This task is already closed');
+      }
 
       // Pay the worker: balance and ledger move together, or not at all.
       const wallet = await tx.wallet.upsert({
@@ -412,7 +453,10 @@ export async function approveTaskSubmission(
     }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error) {
     console.error('Task approval error:', error);
-    if (error instanceof Error && error.message.startsWith('Only pending')) {
+    if (
+      error instanceof Error &&
+      (error.message.startsWith('Only pending') || error.message === 'This task is already closed')
+    ) {
       throw error;
     }
     throw new Error('Could not approve this submission');

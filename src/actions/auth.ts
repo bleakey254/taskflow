@@ -11,7 +11,7 @@ import {
   normalizeEmail,
 } from '@/lib/auth';
 import { consume, reset as resetRateLimit, retryMessage } from '@/lib/rate-limit';
-import { prisma } from '@/lib/prisma';
+import { prisma, INTERACTIVE_TRANSACTION_OPTIONS } from '@/lib/prisma';
 import { Role, UserStatus } from '@/types/prisma';
 
 const MIN_PASSWORD_LENGTH = 8;
@@ -78,38 +78,43 @@ export async function registerUser(
     // Hash password
     const hashedPassword = await hashPassword(password);
 
-    // Create user
-    const user = await prisma.user.create({
-      data: {
-        email,
-        password: hashedPassword,
-        name: trimmedName,
-        role: role as Role,
-        status: UserStatus.ACTIVE,
-      },
-    });
-
-    // Create profile based on role
-    if (role === Role.WORKER) {
-      await prisma.workerProfile.create({
+    // User, profile and wallet are created together. Separate calls could
+    // leave an account with no wallet, which breaks every earning path.
+    const user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
         data: {
-          userId: user.id,
+          email,
+          password: hashedPassword,
+          name: trimmedName,
+          role: role as Role,
+          status: UserStatus.ACTIVE,
         },
       });
 
-      // Every worker needs a wallet before they can earn or withdraw.
-      await prisma.wallet.create({
-        data: {
-          workerId: user.id,
-        },
-      });
-    } else if (role === Role.CLIENT) {
-      await prisma.clientProfile.create({
-        data: {
-          userId: user.id,
-        },
-      });
-    }
+      // Create profile based on role
+      if (role === Role.WORKER) {
+        await tx.workerProfile.create({
+          data: {
+            userId: created.id,
+          },
+        });
+
+        // Every worker needs a wallet before they can earn or withdraw.
+        await tx.wallet.create({
+          data: {
+            workerId: created.id,
+          },
+        });
+      } else if (role === Role.CLIENT) {
+        await tx.clientProfile.create({
+          data: {
+            userId: created.id,
+          },
+        });
+      }
+
+      return created;
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
 
     // Auto-login after registration
     const { session, token } = await createSession(user.id);
@@ -125,6 +130,11 @@ export async function registerUser(
     });
   } catch (error) {
     console.error('Registration error:', error);
+    // Two signups racing for one address: the unique index decides, and the
+    // loser should see the same message as the pre-check above.
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002') {
+      throw new Error('An account with this email already exists');
+    }
     throw new Error('An error occurred during registration');
   }
 

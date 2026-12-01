@@ -51,3 +51,4 @@ next-env.d.ts
 # local dev logs
 /dev-server.log
 /e2e.log
+/pg-server.log
