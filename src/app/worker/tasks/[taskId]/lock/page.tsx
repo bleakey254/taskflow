@@ -23,10 +23,10 @@ export default async function TaskLockPage({
   searchParams,
 }: {
   params: Promise<{ taskId: string }>;
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string; pending?: string }>;
 }) {
   const { taskId } = await params;
-  const { error } = await searchParams;
+  const { error, pending } = await searchParams;
 
   // Derive the worker from the session; anything else is rejected here.
   const user = await requireRole([Role.WORKER]);
@@ -42,7 +42,10 @@ export default async function TaskLockPage({
     redirect('/worker/tasks');
   }
 
-  const wallet = await prisma.wallet.findUnique({ where: { workerId: user.id } });
+  const [wallet, unread] = await Promise.all([
+    prisma.wallet.findUnique({ where: { workerId: user.id } }),
+    prisma.notification.count({ where: { recipientId: user.id, read: false } }),
+  ]);
   const balance = wallet ? formatMoney(wallet.balance) : undefined;
   const simulated = isPaymentSimulationEnabled();
 
@@ -70,7 +73,12 @@ export default async function TaskLockPage({
             <img alt="TaskFlow Logo" className="h-8 w-auto object-contain" src="/taskflow-logo.svg" />
             <span className="font-headline-sm text-headline-sm text-on-surface tracking-tight font-bold">TaskFlow</span>
           </Link>
-          <HeaderUser name={user.name} balance={balance} />
+          <HeaderUser
+            name={user.name}
+            balance={balance}
+            notifications={unread}
+            notificationsHref="/worker/notifications"
+          />
         </>
       }
       title="Unlock This Task"
@@ -117,6 +125,15 @@ export default async function TaskLockPage({
             {simulated && (
               <p className="mb-space-md font-body-sm text-body-sm text-tertiary">
                 Development mode: this unlock is simulated and no money is moved.
+              </p>
+            )}
+            {pending && (
+              <p className="mb-space-md font-body-sm text-body-sm text-primary flex items-start gap-1" role="status">
+                <span className="material-symbols-outlined text-[16px] mt-0.5">smartphone</span>
+                <span>
+                  An M-Pesa prompt was sent to your phone. Approve it to finish unlocking this task; this page
+                  will let you in once the payment is confirmed.
+                </span>
               </p>
             )}
             {error && (

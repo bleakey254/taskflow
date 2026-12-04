@@ -1,7 +1,9 @@
 import { requireRole } from '@/lib/middleware/auth';
 import { approveTaskSubmission, rejectTaskSubmission } from '@/actions/task';
+import { fundTask } from '@/actions/escrow';
+import { formatMoney } from '@/lib/constants';
 import { prisma } from '@/lib/prisma';
-import { Role, SubmissionStatus } from '@/types/prisma';
+import { Role, SubmissionStatus, TaskStatus } from '@/types/prisma';
 import { notFound, redirect } from 'next/navigation';
 import Link from 'next/link';
 
@@ -21,10 +23,10 @@ export default async function TaskSubmissionsPage({
   searchParams,
 }: {
   params: Promise<{ taskId: string }>;
-  searchParams: Promise<{ error?: string; reviewed?: string }>;
+  searchParams: Promise<{ error?: string; reviewed?: string; funded?: string }>;
 }) {
   const { taskId } = await params;
-  const { error, reviewed } = await searchParams;
+  const { error, reviewed, funded } = await searchParams;
 
   // Require authentication and CLIENT role
   const user = await requireRole([Role.CLIENT]);
@@ -37,6 +39,8 @@ export default async function TaskSubmissionsPage({
       title: true,
       budget: true,
       currency: true,
+      fundedAt: true,
+      status: true,
       submissions: {
         orderBy: { submittedAt: 'desc' },
         select: {
@@ -73,6 +77,19 @@ export default async function TaskSubmissionsPage({
     redirect(`/client/tasks/${taskId}/submissions?reviewed=approved`);
   };
 
+  const fundAction = async (formData: FormData) => {
+    'use server';
+
+    try {
+      await fundTask(formData);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not fund this task';
+      redirect(`/client/tasks/${taskId}/submissions?error=${encodeURIComponent(message)}`);
+    }
+
+    redirect(`/client/tasks/${taskId}/submissions?funded=1`);
+  };
+
   const rejectAction = async (formData: FormData) => {
     'use server';
 
@@ -85,6 +102,10 @@ export default async function TaskSubmissionsPage({
 
     redirect(`/client/tasks/${taskId}/submissions?reviewed=rejected`);
   };
+
+  // A dispute freezes the task, so the server refuses approvals: do not offer
+  // that action while the dispute is unresolved.
+  const isDisputed = task.status === TaskStatus.DISPUTED;
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -110,9 +131,39 @@ export default async function TaskSubmissionsPage({
           </div>
 
           <div className="px-6 py-6">
+            <div
+              className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-sm ${
+                task.fundedAt
+                  ? 'border-green-200 bg-green-50 text-green-800'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+              }`}
+            >
+              <span>
+                {task.fundedAt
+                  ? `Escrow funded: ${formatMoney(task.budget)} is held and can be paid out on approval.`
+                  : `This task is not funded yet. Approval is blocked until ${formatMoney(task.budget)} is paid into escrow.`}
+              </span>
+              {!task.fundedAt && (
+                <form action={fundAction}>
+                  <input type="hidden" name="taskId" value={task.id} />
+                  <button
+                    type="submit"
+                    className="rounded bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                  >
+                    Fund escrow
+                  </button>
+                </form>
+              )}
+            </div>
+
             {reviewed && (
               <p className="mb-4 text-sm text-green-700" role="status">
                 Submission {reviewed}. The worker has been notified.
+              </p>
+            )}
+            {funded && (
+              <p className="mb-4 text-sm text-green-700" role="status">
+                Escrow funded. You can approve work for this task now.
               </p>
             )}
             {error && (
@@ -158,7 +209,12 @@ export default async function TaskSubmissionsPage({
                         <p className="text-gray-700 whitespace-pre-wrap">{submission.content}</p>
                       </div>
 
-                      {isPending ? (
+                      {isPending && isDisputed ? (
+                        <p className="mt-3 text-sm text-amber-700">
+                          Under dispute — an administrator must resolve it before this submission can be
+                          approved or rejected.
+                        </p>
+                      ) : isPending ? (
                         <form className="mt-4 space-y-3" action={approveAction}>
                           <input type="hidden" name="submissionId" value={submission.id} />
                           <div>

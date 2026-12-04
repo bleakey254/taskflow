@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import { getWallet, requestWithdrawal } from '@/actions/wallet';
 import { requireRole } from '@/lib/middleware/auth';
+import { prisma } from '@/lib/prisma';
 import { formatMoney, MIN_WITHDRAWAL } from '@/lib/constants';
 import { Role, WalletTransactionType } from '@/types/prisma';
 import { PageShell, HeaderUser } from '@/components/layout';
@@ -24,7 +25,10 @@ export default async function WorkerWalletPage({
   const user = await requireRole([Role.WORKER]);
   const { requested, error } = await searchParams;
 
-  const wallet = await getWallet();
+  const [wallet, unread] = await Promise.all([
+    getWallet(),
+    prisma.notification.count({ where: { recipientId: user.id, read: false } }),
+  ]);
 
   if (!wallet) {
     return (
@@ -70,7 +74,12 @@ export default async function WorkerWalletPage({
             <img alt="TaskFlow Logo" className="h-8 w-auto object-contain" src="/taskflow-logo.svg" />
             <span className="font-headline-sm text-headline-sm text-on-surface tracking-tight font-bold">TaskFlow</span>
           </Link>
-          <HeaderUser name={user.name} balance={balance} />
+          <HeaderUser
+            name={user.name}
+            balance={balance}
+            notifications={unread}
+            notificationsHref="/worker/notifications"
+          />
         </>
       }
       title="Wallet"

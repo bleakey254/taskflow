@@ -1,7 +1,7 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { requireAuth, requireRole } from '@/lib/middleware/auth';
+import { requireRole } from '@/lib/middleware/auth';
 import { prisma, INTERACTIVE_TRANSACTION_OPTIONS } from '@/lib/prisma';
 import { formatMoney, MIN_WITHDRAWAL } from '@/lib/constants';
 import { WithdrawalStatus, Role, NotificationType } from '@/types/prisma';
@@ -13,7 +13,7 @@ export async function getWallet() {
   'use server';
 
   // Derive the worker from the session. Never trust a caller-supplied id.
-  const user = await requireAuth();
+  const user = await requireRole([Role.WORKER]);
 
   try {
     // Every worker needs a wallet. Creating it on first visit keeps older

@@ -13,19 +13,51 @@ export const metadata = {
   description: 'Browse and complete micro-tasks',
 };
 
-export default async function WorkerTasksPage() {
-  const user = await requireRole([Role.WORKER]);
+const PAGE_SIZE = 9;
 
-  const [available, unlocked] = await Promise.all([
+export default async function WorkerTasksPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string; category?: string; page?: string }>;
+}) {
+  const user = await requireRole([Role.WORKER]);
+  const { q, category, page } = await searchParams;
+
+  const search = (q ?? '').trim().slice(0, 100);
+  const categoryId = (category ?? '').trim();
+  const requestedPage = Number.parseInt(page ?? '1', 10);
+  const currentPage = Number.isFinite(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+
+  // Browse used to load every published task in one query. It is now filtered,
+  // searched and paged at the database, so the page stays bounded as the
+  // marketplace grows.
+  const where = {
+    status: { in: [TaskStatus.PUBLISHED, TaskStatus.VIEWED] },
+    ...(categoryId ? { categoryId } : {}),
+    ...(search
+      ? {
+          OR: [
+            { title: { contains: search, mode: 'insensitive' as const } },
+            { previewDescription: { contains: search, mode: 'insensitive' as const } },
+          ],
+        }
+      : {}),
+  };
+
+  const [available, availableCount, categories, unlocked, wallet, unread] = await Promise.all([
     prisma.task.findMany({
-      where: { status: { in: [TaskStatus.PUBLISHED, TaskStatus.VIEWED] } },
+      where,
       include: {
         category: { select: { name: true } },
         client: { select: { name: true } },
         _count: { select: { unlocks: true } },
       },
       orderBy: { createdAt: 'desc' },
+      skip: (currentPage - 1) * PAGE_SIZE,
+      take: PAGE_SIZE,
     }),
+    prisma.task.count({ where }),
+    prisma.taskCategory.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true } }),
     prisma.taskUnlock.findMany({
       where: {
         workerId: user.id,
@@ -38,10 +70,23 @@ export default async function WorkerTasksPage() {
       },
       orderBy: { unlockedAt: 'desc' },
     }),
+    prisma.wallet.findUnique({ where: { workerId: user.id } }),
+    prisma.notification.count({ where: { recipientId: user.id, read: false } }),
   ]);
 
-  const wallet = await prisma.wallet.findUnique({ where: { workerId: user.id } });
   const balance = wallet ? formatMoney(wallet.balance) : undefined;
+  const totalPages = Math.max(1, Math.ceil(availableCount / PAGE_SIZE));
+  const firstOnPage = availableCount === 0 ? 0 : (currentPage - 1) * PAGE_SIZE + 1;
+  const lastOnPage = Math.min(currentPage * PAGE_SIZE, availableCount);
+
+  const pageHref = (target: number) => {
+    const params = new URLSearchParams();
+    if (search) params.set('q', search);
+    if (categoryId) params.set('category', categoryId);
+    if (target > 1) params.set('page', String(target));
+    const query = params.toString();
+    return query ? `/worker/tasks?${query}` : '/worker/tasks';
+  };
 
   return (
     <PageShell
@@ -51,7 +96,7 @@ export default async function WorkerTasksPage() {
             <img alt="TaskFlow Logo" className="h-8 w-auto object-contain" src="/taskflow-logo.svg" />
             <span className="font-headline-sm text-headline-sm text-on-surface tracking-tight font-bold">TaskFlow</span>
           </Link>
-          <HeaderUser name={user.name} balance={balance} />
+          <HeaderUser name={user.name} balance={balance} notifications={unread} />
         </>
       }
       title="Available Tasks"
@@ -89,15 +134,54 @@ export default async function WorkerTasksPage() {
         </section>
       )}
 
-      <h2 className="font-headline-sm text-headline-sm text-on-surface font-bold mb-space-md">
-        Open tasks
-      </h2>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-space-md mb-space-md">
+        <h2 className="font-headline-sm text-headline-sm text-on-surface font-bold">Open tasks</h2>
+
+        <form method="get" className="flex flex-wrap items-center gap-space-sm">
+          <label htmlFor="q" className="sr-only">Search tasks</label>
+          <input
+            id="q"
+            name="q"
+            type="search"
+            defaultValue={search}
+            placeholder="Search tasks"
+            className="h-10 rounded-lg border border-outline-variant bg-surface-container-lowest px-3 font-body-sm text-body-sm text-on-surface"
+          />
+          <label htmlFor="category" className="sr-only">Category</label>
+          <select
+            id="category"
+            name="category"
+            defaultValue={categoryId}
+            className="h-10 rounded-lg border border-outline-variant bg-surface-container-lowest px-3 font-body-sm text-body-sm text-on-surface"
+          >
+            <option value="">All categories</option>
+            {categories.map((option) => (
+              <option key={option.id} value={option.id}>{option.name}</option>
+            ))}
+          </select>
+          <button
+            type="submit"
+            className="h-10 rounded-lg bg-primary px-space-md font-label-md text-label-md font-bold text-on-primary"
+          >
+            Filter
+          </button>
+          {(search || categoryId) && (
+            <Link href="/worker/tasks" className="font-body-sm text-body-sm text-on-surface-variant hover:text-on-surface">
+              Clear
+            </Link>
+          )}
+        </form>
+      </div>
 
       {available.length === 0 ? (
         <Card variant="outlined" padding="lg" className="text-center flex flex-col items-center justify-center min-h-[240px]">
           <span className="material-symbols-outlined text-[48px] text-on-surface-variant/30">task_alt</span>
-          <p className="font-body-md text-body-md text-on-surface-variant mt-space-sm">No tasks available right now</p>
-          <p className="font-body-sm text-body-sm text-on-surface-variant/60 mt-1">Check back later for new opportunities</p>
+          <p className="font-body-md text-body-md text-on-surface-variant mt-space-sm">
+            {search || categoryId ? 'No tasks match those filters' : 'No tasks available right now'}
+          </p>
+          <p className="font-body-sm text-body-sm text-on-surface-variant/60 mt-1">
+            {search || categoryId ? 'Try a different search or category.' : 'Check back later for new opportunities'}
+          </p>
         </Card>
       ) : (
         <div className="grid gap-gutter sm:grid-cols-2 lg:grid-cols-3">
@@ -139,6 +223,31 @@ export default async function WorkerTasksPage() {
               </LinkButton>
             </Card>
           ))}
+        </div>
+      )}
+
+      {availableCount > 0 && (
+        <div className="mt-space-lg flex flex-wrap items-center justify-between gap-space-md">
+          <p className="font-body-sm text-body-sm text-on-surface-variant">
+            Showing {firstOnPage}–{lastOnPage} of {availableCount}
+          </p>
+          {totalPages > 1 && (
+            <div className="flex items-center gap-space-sm">
+              {currentPage > 1 && (
+                <LinkButton href={pageHref(currentPage - 1)} size="sm" variant="outlined">
+                  Previous
+                </LinkButton>
+              )}
+              <span className="font-body-sm text-body-sm text-on-surface-variant">
+                Page {currentPage} of {totalPages}
+              </span>
+              {currentPage < totalPages && (
+                <LinkButton href={pageHref(currentPage + 1)} size="sm" variant="outlined">
+                  Next
+                </LinkButton>
+              )}
+            </div>
+          )}
         </div>
       )}
     </PageShell>

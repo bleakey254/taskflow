@@ -14,7 +14,7 @@ export const metadata = {
 export default async function EscrowAndPayoutsPage() {
   const admin = await requireRole([Role.ADMIN]);
 
-  const [earnings, refunds, pending, completedVolume, wallets] = await Promise.all([
+  const [earnings, refunds, pending, completedVolume, wallets, escrowHeld, fundedTasks] = await Promise.all([
     prisma.walletTransaction.aggregate({ where: { type: 'TASK_EARNING' }, _sum: { amount: true } }),
     prisma.walletTransaction.aggregate({ where: { type: 'REFUND' }, _sum: { amount: true } }),
     prisma.withdrawal.aggregate({ where: { status: WithdrawalStatus.PENDING }, _sum: { amount: true } }),
@@ -24,20 +24,36 @@ export default async function EscrowAndPayoutsPage() {
       orderBy: { balance: 'desc' },
       take: 25,
     }),
+    prisma.task.aggregate({
+      where: {
+        fundedAt: { not: null },
+        status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED] },
+      },
+      _sum: { budget: true },
+    }),
+    prisma.payment.count({ where: { purpose: 'TASK_FUNDING', status: 'SUCCEEDED' } }),
   ]);
 
   const held = Number(pending._sum.amount?.toString() ?? 0);
   const paid = Number(earnings._sum.amount?.toString() ?? 0);
   const refunded = Number(refunds._sum.amount?.toString() ?? 0);
   const volume = Number(completedVolume._sum.budget?.toString() ?? 0);
+  const escrow = Number(escrowHeld._sum?.budget?.toString() ?? 0);
 
   return (
     <AdminShell
       userName={admin.name}
       title="Payouts"
-      description="There is no separate escrow ledger yet: completed task volume is what clients owed, and wallet balances are what workers are owed."
+      description="Client budgets are held in escrow before work is approved, so every worker payout is backed by money the client already put up."
     >
-      <StatGrid columns={4} gap="md">
+      <StatGrid columns={3} gap="md">
+        <DataCard
+          title="Escrow held"
+          value={formatMoney(escrow)}
+          icon={<span className="material-symbols-outlined text-[24px]">lock</span>}
+          iconColor="tertiary"
+          subtitle={`${fundedTasks} funded task${fundedTasks === 1 ? '' : 's'}`}
+        />
         <DataCard
           title="Completed task volume"
           value={formatMoney(volume)}

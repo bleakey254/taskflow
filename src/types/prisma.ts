@@ -111,6 +111,7 @@ export enum PaymentStatus {
 
 export enum PaymentPurpose {
   TASK_UNLOCK = 'TASK_UNLOCK',
+  TASK_FUNDING = 'TASK_FUNDING',
   WITHDRAWAL = 'WITHDRAWAL',
   REFUND = 'REFUND',
   ADJUSTMENT = 'ADJUSTMENT'

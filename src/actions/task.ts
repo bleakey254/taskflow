@@ -4,7 +4,28 @@ import { revalidatePath } from 'next/cache';
 import { requireAuth, requireRole } from '@/lib/middleware/auth';
 import { prisma, INTERACTIVE_TRANSACTION_OPTIONS } from '@/lib/prisma';
 import { MIN_TASK_BUDGET, CURRENCY } from '@/lib/constants';
-import { Role, TaskStatus, SubmissionStatus, NotificationType } from '@/types/prisma';
+import {
+  Role,
+  TaskStatus,
+  SubmissionStatus,
+  NotificationType,
+  PaymentPurpose,
+  PaymentStatus,
+} from '@/types/prisma';
+
+// Approval pays the worker, so the client's money must already be in escrow.
+const TASK_NOT_FUNDED =
+  'This task has no escrow funding yet. Fund the task budget before approving work.';
+
+// A dispute freezes the task so the same escrow cannot be paid out here and
+// again by the administrator arbitrating the dispute.
+const TASK_DISPUTED =
+  'This task is under dispute. An administrator must resolve it before the work can be approved.';
+
+// Rejecting during a dispute would close the submission being arbitrated and
+// reset progress on a task an administrator has frozen.
+const TASK_DISPUTED_REJECTION =
+  'This task is under dispute. An administrator must resolve it before the submission can be rejected.';
 
 // Task creation action (creates a DRAFT: the client publishes it afterwards)
 export async function createTask(
@@ -317,6 +338,10 @@ export async function approveTaskSubmission(
     throw new Error('Only pending submissions can be approved');
   }
 
+  if (submission.task.status === TaskStatus.DISPUTED) {
+    throw new Error(TASK_DISPUTED);
+  }
+
   let rating: number | undefined;
   if (ratingStr) {
     const ratingNum = parseInt(ratingStr, 10);
@@ -367,14 +392,51 @@ export async function approveTaskSubmission(
       const taskClaimed = await tx.task.updateMany({
         where: {
           id: submission.taskId,
-          status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED] },
+          status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.DISPUTED] },
         },
         data: { status: TaskStatus.COMPLETED, completedAt: new Date() },
       });
 
       if (taskClaimed.count === 0) {
-        throw new Error('This task is already closed');
+        const current = await tx.task.findUnique({
+          where: { id: submission.taskId },
+          select: { status: true },
+        });
+
+        // A dispute opened between the checks above and this claim is the most
+        // likely reason, and it needs its own message.
+        throw new Error(current?.status === TaskStatus.DISPUTED ? TASK_DISPUTED : 'This task is already closed');
       }
+
+      // Money first, earnings second: a wallet credit is only allowed when the
+      // client actually put the budget into escrow. Throwing here rolls the
+      // whole transaction back, including the claims above.
+      const funding = await tx.payment.findFirst({
+        where: {
+          taskId: submission.taskId,
+          purpose: PaymentPurpose.TASK_FUNDING,
+          status: PaymentStatus.SUCCEEDED,
+        },
+        select: { id: true, metadata: true },
+      });
+
+      if (!funding) {
+        throw new Error(TASK_NOT_FUNDED);
+      }
+
+      // Mark the escrow as released so the same budget cannot back a second
+      // payout (for example through a later dispute).
+      await tx.payment.update({
+        where: { id: funding.id },
+        data: {
+          metadata: {
+            ...(funding.metadata as Record<string, unknown> | null),
+            releasedAt: new Date().toISOString(),
+            releasedTo: submission.workerId,
+            submissionId: submission.id,
+          },
+        },
+      });
 
       // Pay the worker: balance and ledger move together, or not at all.
       const wallet = await tx.wallet.upsert({
@@ -450,12 +512,31 @@ export async function approveTaskSubmission(
           relatedEntityId: submission.taskId,
         },
       });
+
+      // Durable trail for money moving, independent of the admin-only ledger.
+      await tx.auditLog.create({
+        data: {
+          actorId: reviewerId,
+          action: 'SUBMISSION_APPROVED',
+          entityType: 'Submission',
+          entityId: submissionId,
+          metadata: {
+            taskId: submission.taskId,
+            workerId: submission.workerId,
+            payout: Number(payout.toString()),
+            rating: rating ?? null,
+          },
+        },
+      });
     }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error) {
     console.error('Task approval error:', error);
     if (
       error instanceof Error &&
-      (error.message.startsWith('Only pending') || error.message === 'This task is already closed')
+      (error.message.startsWith('Only pending') ||
+        error.message === 'This task is already closed' ||
+        error.message === TASK_NOT_FUNDED ||
+        error.message === TASK_DISPUTED)
     ) {
       throw error;
     }
@@ -505,8 +586,23 @@ export async function rejectTaskSubmission(
     throw new Error('Only pending submissions can be rejected');
   }
 
+  if (submission.task.status === TaskStatus.DISPUTED) {
+    throw new Error(TASK_DISPUTED_REJECTION);
+  }
+
   try {
     await prisma.$transaction(async (tx) => {
+      // A dispute opened after the check above must not let this rejection
+      // through either, so the status is re-read inside the transaction.
+      const currentTask = await tx.task.findUnique({
+        where: { id: submission.taskId },
+        select: { status: true },
+      });
+
+      if (currentTask?.status === TaskStatus.DISPUTED) {
+        throw new Error(TASK_DISPUTED_REJECTION);
+      }
+
       const claimed = await tx.submission.updateMany({
         where: { id: submissionId, status: SubmissionStatus.PENDING },
         data: {
@@ -544,10 +640,23 @@ export async function rejectTaskSubmission(
           relatedEntityId: submission.id,
         },
       });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: user.id,
+          action: 'SUBMISSION_REJECTED',
+          entityType: 'Submission',
+          entityId: submission.id,
+          metadata: { taskId: submission.taskId, workerId: submission.workerId },
+        },
+      });
     }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error) {
     console.error('Task rejection error:', error);
-    if (error instanceof Error && error.message.startsWith('Only pending')) {
+    if (
+      error instanceof Error &&
+      (error.message.startsWith('Only pending') || error.message === TASK_DISPUTED_REJECTION)
+    ) {
       throw error;
     }
     throw new Error('Could not reject this submission');
@@ -567,9 +676,12 @@ const UNLOCKABLE_STATUSES = [
   TaskStatus.IN_PROGRESS,
 ];
 
-// Get task for preview (visible to any signed-in worker, no full description)
+// Get task for preview (visible to any signed-in user, no full description)
 export async function getTaskPreview(taskId: string) {
   'use server';
+
+  // Signed-in only; keep this outside the try so the redirect is not swallowed.
+  const user = await requireAuth();
 
   try {
     const task = await prisma.task.findFirst({
@@ -601,7 +713,24 @@ export async function getTaskPreview(taskId: string) {
       },
     });
 
-    return task ?? null;
+    if (!task) {
+      return null;
+    }
+
+    // Record that this worker looked at the task. TaskView was defined but
+    // never written, which left the view analytics empty. Best effort: a
+    // failed tracking write must not hide the task.
+    if (user.role === Role.WORKER) {
+      await prisma.taskView
+        .upsert({
+          where: { taskId_workerId: { taskId: task.id, workerId: user.id } },
+          update: { viewedAt: new Date() },
+          create: { taskId: task.id, workerId: user.id },
+        })
+        .catch((error) => console.error('Task view tracking error:', error));
+    }
+
+    return task;
   } catch (error) {
     console.error('Get task preview error:', error);
     return null;

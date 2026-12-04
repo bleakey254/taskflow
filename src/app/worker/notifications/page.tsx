@@ -2,11 +2,10 @@ import { requireRole } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/prisma';
 import { formatMoney } from '@/lib/constants';
 import { Role } from '@/types/prisma';
-import { markAllNotificationsAsRead } from '@/actions/notifications';
+import { markAllNotificationsAsRead, markNotificationAsRead } from '@/actions/notifications';
 import { PageShell, HeaderUser } from '@/components/layout';
 import { Card } from '@/components/layout';
 import { Button } from '@/components/layout';
-import { Badge } from '@/components/layout';
 import Link from 'next/link';
 
 export const metadata = {
@@ -41,6 +40,15 @@ export default async function NotificationsPage() {
     prisma.notification.count({ where: { recipientId: user.id, read: false } }),
   ]);
 
+  const markReadAction = async (formData: FormData) => {
+    'use server';
+
+    const notificationId = formData.get('notificationId');
+    if (typeof notificationId === 'string' && notificationId) {
+      await markNotificationAsRead(notificationId);
+    }
+  };
+
   return (
     <PageShell
       header={
@@ -53,6 +61,7 @@ export default async function NotificationsPage() {
             name={user.name}
             balance={wallet ? formatMoney(wallet.balance) : undefined}
             notifications={unread}
+            notificationsHref="/worker/notifications"
           />
         </>
       }
@@ -98,7 +107,16 @@ export default async function NotificationsPage() {
                     </div>
                     <p className="font-body-sm text-body-sm text-on-surface-variant mt-0.5">{notification.message}</p>
                     {!notification.read && (
-                      <Badge variant="primary" size="sm" className="mt-space-xs">New</Badge>
+                      <form action={markReadAction} className="mt-space-xs">
+                        <input type="hidden" name="notificationId" value={notification.id} />
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 font-label-sm text-label-sm font-semibold text-primary hover:bg-primary/20 transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">check</span>
+                          Mark as read
+                        </button>
+                      </form>
                     )}
                   </div>
                 </div>

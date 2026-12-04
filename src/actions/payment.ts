@@ -6,6 +6,7 @@ import { requireRole } from '@/lib/middleware/auth';
 import { prisma, INTERACTIVE_TRANSACTION_OPTIONS } from '@/lib/prisma';
 import { UNLOCK_FEE, CURRENCY } from '@/lib/constants';
 import { isPaymentSimulationEnabled } from '@/lib/payments';
+import { initiateStkPush, isMpesaConfigured, normalizeMpesaPhone } from '@/lib/mpesa-client';
 import {
   Role,
   TaskStatus,
@@ -65,15 +66,6 @@ export async function initiateTaskUnlockPayment(
     return { success: false, error: 'You have already unlocked this task' };
   }
 
-  if (!isPaymentSimulationEnabled()) {
-    // Without a provider integration there is no charge to make, so refuse
-    // instead of marking an unpaid unlock as successful.
-    return {
-      success: false,
-      error: 'M-Pesa checkout is not configured in this deployment yet. No charge was made.',
-    };
-  }
-
   // The key is scoped to the attempt, not just the task: a worker whose charge
   // failed must be able to try again, and a key reused across attempts would
   // collide with the FAILED row and refuse the retry as a double submit. A
@@ -83,6 +75,96 @@ export async function initiateTaskUnlockPayment(
     where: { userId: user.id, taskId: task.id, purpose: PaymentPurpose.TASK_UNLOCK },
   });
   const idempotencyKey = `${user.id}:${taskId}:unlock:${previousAttempts + 1}`;
+
+  // Real STK push: the payment stays PENDING until /api/webhooks/mpesa records
+  // the customer's result. Nothing here may mark it paid.
+  if (!isPaymentSimulationEnabled()) {
+    if (!isMpesaConfigured()) {
+      return {
+        success: false,
+        error: 'M-Pesa checkout is not configured in this deployment yet. No charge was made.',
+      };
+    }
+
+    const internalTransactionId = `INT_${randomUUID()}`;
+    let payment: { id: string };
+
+    try {
+      payment = await prisma.payment.create({
+        data: {
+          userId: user.id,
+          taskId: task.id,
+          amount: UNLOCK_FEE,
+          currency: CURRENCY,
+          purpose: PaymentPurpose.TASK_UNLOCK,
+          provider: 'MPESA',
+          providerTransactionId: internalTransactionId,
+          internalTransactionId,
+          status: PaymentStatus.PENDING,
+          idempotencyKey,
+          metadata: { phoneNumber, channel: 'STK_PUSH' },
+        },
+        select: { id: true },
+      });
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002') {
+        return { success: false, error: 'You have already unlocked this task' };
+      }
+      console.error('Payment reservation error:', error);
+      return { success: false, error: 'An error occurred while processing payment' };
+    }
+
+    try {
+      const callbackUrl =
+        process.env.MPESA_CALLBACK_URL ??
+        `${(process.env.APP_URL ?? 'http://127.0.0.1:3000').replace(/\/$/, '')}/api/webhooks/mpesa`;
+
+      const stk = await initiateStkPush({
+        phoneNumber: normalizeMpesaPhone(phoneNumber),
+        amount: UNLOCK_FEE,
+        accountReference: `TASK-${task.id.slice(0, 8)}`,
+        description: 'Task unlock',
+        callbackUrl,
+      });
+
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          // The webhook finds the row by either id, so store the provider's
+          // checkout id as soon as it exists.
+          providerTransactionId: stk.checkoutRequestId,
+          metadata: {
+            phoneNumber,
+            channel: 'STK_PUSH',
+            checkoutRequestId: stk.checkoutRequestId,
+            merchantRequestId: stk.merchantRequestId ?? null,
+            requestedAt: new Date().toISOString(),
+          },
+        },
+      });
+    } catch (error) {
+      console.error('M-Pesa STK push error:', error);
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: PaymentStatus.FAILED,
+          metadata: {
+            phoneNumber,
+            channel: 'STK_PUSH',
+            failureReason: error instanceof Error ? error.message : 'STK push failed',
+          },
+        },
+      });
+      return {
+        success: false,
+        error: 'M-Pesa could not start the payment. You were not charged — please try again.',
+      };
+    }
+
+    revalidatePath(`/worker/tasks/${taskId}/lock`);
+
+    return { success: true, redirectUrl: `/worker/tasks/${taskId}/lock?pending=1` };
+  }
 
   try {
     await prisma.$transaction(async (tx) => {

@@ -9,8 +9,11 @@ import {
   validateSession,
   deleteSession,
   normalizeEmail,
+  createPasswordResetToken,
+  resetPasswordWithToken,
 } from '@/lib/auth';
 import { consume, reset as resetRateLimit, retryMessage } from '@/lib/rate-limit';
+import { sendEmail } from '@/lib/email';
 import { prisma, INTERACTIVE_TRANSACTION_OPTIONS } from '@/lib/prisma';
 import { Role, UserStatus } from '@/types/prisma';
 
@@ -20,6 +23,10 @@ const LOGIN_LIMIT = 8;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const REGISTER_LIMIT = 10;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+const RESET_REQUEST_LIMIT = 5;
+const RESET_REQUEST_WINDOW_MS = 60 * 60 * 1000;
+const RESET_SUBMIT_LIMIT = 10;
+const RESET_SUBMIT_WINDOW_MS = 15 * 60 * 1000;
 
 async function clientAddress(): Promise<string> {
   const headerStore = await headers();
@@ -60,7 +67,7 @@ export async function registerUser(
     throw new Error('Invalid role selected');
   }
 
-  const limit = consume(`register:${await clientAddress()}`, REGISTER_LIMIT, REGISTER_WINDOW_MS);
+  const limit = await consume(`register:${await clientAddress()}`, REGISTER_LIMIT, REGISTER_WINDOW_MS);
   if (!limit.allowed) {
     throw new Error(retryMessage(limit.retryAfterSeconds));
   }
@@ -160,7 +167,7 @@ export async function loginUser(
 
   const email = normalizeEmail(rawEmail);
   const rateLimitKey = `login:${await clientAddress()}:${email}`;
-  const limit = consume(rateLimitKey, LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  const limit = await consume(rateLimitKey, LOGIN_LIMIT, LOGIN_WINDOW_MS);
   if (!limit.allowed) {
     throw new Error(retryMessage(limit.retryAfterSeconds));
   }
@@ -188,7 +195,7 @@ export async function loginUser(
   }
 
   // Successful login clears the failure window for this address.
-  resetRateLimit(rateLimitKey);
+  await resetRateLimit(rateLimitKey);
 
   try {
     // Create session
@@ -268,4 +275,102 @@ export async function signOut(): Promise<void> {
     await deleteSession(token);
     cookieStore.delete('session-token');
   }
+}
+
+// Start a password reset. The response is deliberately identical whether or not
+// the address belongs to an account, so this cannot be used to enumerate users.
+export async function requestPasswordReset(
+  prevState: unknown | undefined,
+  formData: FormData
+): Promise<void> {
+  'use server';
+
+  const rawEmail = (formData.get('email') as string | null) ?? '';
+  const email = normalizeEmail(rawEmail);
+
+  if (!EMAIL_PATTERN.test(email)) {
+    throw new Error('Enter a valid email address');
+  }
+
+  const limit = await consume(
+    `reset-request:${await clientAddress()}:${email}`,
+    RESET_REQUEST_LIMIT,
+    RESET_REQUEST_WINDOW_MS
+  );
+
+  if (!limit.allowed) {
+    throw new Error(retryMessage(limit.retryAfterSeconds));
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, name: true, email: true, status: true },
+  });
+
+  if (user && user.status === UserStatus.ACTIVE) {
+    const token = await createPasswordResetToken(user.id);
+    const appUrl = process.env.APP_URL ?? 'http://127.0.0.1:3000';
+    const resetUrl = `${appUrl.replace(/\/$/, '')}/reset-password?token=${token}`;
+
+    await sendEmail({
+      to: user.email,
+      subject: 'Reset your TaskFlow password',
+      text: [
+        `Hi ${user.name},`,
+        '',
+        'Use this link within the next hour to choose a new password:',
+        resetUrl,
+        '',
+        'If you did not ask for this, you can ignore this email.',
+      ].join('\n'),
+    });
+  }
+
+  redirect('/forgot-password?sent=1');
+}
+
+// Redeem a reset token. Returns success/error instead of throwing so the page
+// can show the message inline; the caller redirects afterwards.
+export async function resetPassword(
+  prevState: unknown | undefined,
+  formData: FormData
+): Promise<{ success: boolean; error?: string }> {
+  'use server';
+
+  const token = (formData.get('token') as string | null)?.trim();
+  const password = (formData.get('password') as string | null) ?? '';
+  const confirmPassword = (formData.get('confirmPassword') as string | null) ?? '';
+
+  if (!token) {
+    return { success: false, error: 'This reset link is missing its token.' };
+  }
+
+  const limit = await consume(
+    `reset-submit:${await clientAddress()}`,
+    RESET_SUBMIT_LIMIT,
+    RESET_SUBMIT_WINDOW_MS
+  );
+
+  if (!limit.allowed) {
+    return { success: false, error: retryMessage(limit.retryAfterSeconds) };
+  }
+
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return {
+      success: false,
+      error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
+    };
+  }
+
+  if (password !== confirmPassword) {
+    return { success: false, error: 'Both passwords must match' };
+  }
+
+  const reset = await resetPasswordWithToken(token, password);
+
+  if (!reset) {
+    return { success: false, error: 'This reset link is invalid or has expired.' };
+  }
+
+  return { success: true };
 }

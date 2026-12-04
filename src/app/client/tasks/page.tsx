@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/prisma';
 import { formatMoney } from '@/lib/constants';
 import { publishTask, submitTaskForApproval } from '@/actions/task';
+import { cancelTask, fundTask } from '@/actions/escrow';
 import { Role } from '@/types/prisma';
 import { PageShell, HeaderUser } from '@/components/layout';
 import { Card } from '@/components/layout';
@@ -32,10 +33,10 @@ const taskStatus: Record<string, { label: string; classes: string }> = {
 export default async function ClientTasksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ created?: string; error?: string }>;
+  searchParams: Promise<{ created?: string; error?: string; done?: string }>;
 }) {
   const user = await requireRole([Role.CLIENT]);
-  const { created, error } = await searchParams;
+  const { created, error, done } = await searchParams;
 
   // Failures come back as a query message so the page can show them instead of
   // the action's error reaching the client as an unhandled rejection.
@@ -59,6 +60,32 @@ export default async function ClientTasksPage({
       const message = err instanceof Error ? err.message : 'Could not publish this task';
       redirect(`/client/tasks?error=${encodeURIComponent(message)}`);
     }
+  };
+
+  const fundAction = async (formData: FormData) => {
+    'use server';
+
+    try {
+      await fundTask(formData);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not fund this task';
+      redirect(`/client/tasks?error=${encodeURIComponent(message)}`);
+    }
+
+    redirect('/client/tasks?done=Budget+is+held+in+escrow');
+  };
+
+  const cancelAction = async (formData: FormData) => {
+    'use server';
+
+    try {
+      await cancelTask(formData);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not cancel this task';
+      redirect(`/client/tasks?error=${encodeURIComponent(message)}`);
+    }
+
+    redirect('/client/tasks?done=Task+cancelled');
   };
 
   const tasks = await prisma.task.findMany({
@@ -104,6 +131,9 @@ export default async function ClientTasksPage({
       {error && (
         <p className="mb-space-md font-body-sm text-body-sm text-error" role="alert">{error}</p>
       )}
+      {done && (
+        <p className="mb-space-md font-body-sm text-body-sm text-secondary" role="status">{done}</p>
+      )}
 
       {tasks.length === 0 ? (
         <Card variant="outlined" padding="lg" className="text-center">
@@ -133,6 +163,9 @@ export default async function ClientTasksPage({
                         <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-label-sm text-label-sm font-semibold ${status.classes}`}>
                           {status.label}
                         </span>
+                        <Badge variant={task.fundedAt ? 'secondary' : 'neutral'} size="sm">
+                          {task.fundedAt ? 'Escrow funded' : 'Not funded'}
+                        </Badge>
                       </div>
                       <h3 className="font-headline-sm text-headline-sm text-on-surface font-bold truncate">{task.title}</h3>
                       <p className="font-body-sm text-body-sm text-on-surface-variant mt-0.5 line-clamp-2">
@@ -151,6 +184,12 @@ export default async function ClientTasksPage({
                         <p className="font-body-xs text-body-xs text-on-surface-variant">Budget</p>
                       </div>
                       <div className="flex flex-wrap items-center gap-space-sm">
+                        {!task.fundedAt && !['COMPLETED', 'CANCELLED', 'DISPUTED'].includes(task.status) && (
+                          <form action={fundAction}>
+                            <input type="hidden" name="taskId" value={task.id} />
+                            <Button type="submit" size="sm" variant="tertiary">Fund escrow</Button>
+                          </form>
+                        )}
                         {isDraft && (
                           <>
                             <form action={publishAction}>
@@ -166,6 +205,12 @@ export default async function ClientTasksPage({
                         <LinkButton href={`/client/tasks/${task.id}/submissions`} size="sm" variant="outlined">
                           {task._count.submissions > 0 ? `Review (${task._count.submissions})` : 'Submissions'}
                         </LinkButton>
+                        {!['COMPLETED', 'CANCELLED', 'DISPUTED'].includes(task.status) && (
+                          <form action={cancelAction}>
+                            <input type="hidden" name="taskId" value={task.id} />
+                            <Button type="submit" size="sm" variant="ghost">Cancel</Button>
+                          </form>
+                        )}
                       </div>
                     </div>
                   </div>

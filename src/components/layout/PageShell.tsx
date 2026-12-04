@@ -85,10 +85,17 @@ interface HeaderUserProps {
   avatar?: string | null;
   balance?: string;
   notifications?: number;
+  notificationsHref?: string;
   onSignOut?: () => void;
 }
 
-export function HeaderUser({ name, avatar, balance, notifications = 0 }: HeaderUserProps) {
+export function HeaderUser({
+  name,
+  avatar,
+  balance,
+  notifications = 0,
+  notificationsHref,
+}: HeaderUserProps) {
   const handleSignOut = async () => {
     await signOut();
     window.location.href = '/login';
@@ -102,16 +109,40 @@ export function HeaderUser({ name, avatar, balance, notifications = 0 }: HeaderU
           <span className="font-label-lg text-label-lg text-secondary font-bold">{balance}</span>
         </div>
       )}
-      <button
-        aria-label="Notifications"
-        className="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors relative flex items-center justify-center"
-        type="button"
+      <Link
+        href="/messages"
+        aria-label="Messages"
+        className="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center justify-center"
       >
-        <span className="material-symbols-outlined text-[20px]">notifications</span>
-        {notifications > 0 && (
-          <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-error"></span>
-        )}
-      </button>
+        <span className="material-symbols-outlined text-[20px]">forum</span>
+      </Link>
+      {notificationsHref ? (
+        <Link
+          href={notificationsHref}
+          aria-label={`Notifications${notifications > 0 ? ` (${notifications} unread)` : ''}`}
+          className="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors relative flex items-center justify-center"
+        >
+          <span className="material-symbols-outlined text-[20px]">notifications</span>
+          {notifications > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-error text-white text-[10px] font-bold flex items-center justify-center">
+              {notifications > 9 ? '9+' : notifications}
+            </span>
+          )}
+        </Link>
+      ) : (
+        <button
+          aria-label="Notifications"
+          className="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors relative flex items-center justify-center"
+          type="button"
+        >
+          <span className="material-symbols-outlined text-[20px]">notifications</span>
+          {notifications > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-error text-white text-[10px] font-bold flex items-center justify-center">
+              {notifications > 9 ? '9+' : notifications}
+            </span>
+          )}
+        </button>
+      )}
       <div className="flex items-center gap-space-sm pl-space-xs">
         {avatar ? (
           <img alt={name || 'User'} className="w-8 h-8 rounded-full object-cover" src={avatar} />

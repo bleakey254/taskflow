@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getTaskDetails, submitTask } from '@/actions/task';
+import { openDispute } from '@/actions/dispute';
 import { requireRole } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/prisma';
 import { formatMoney } from '@/lib/constants';
@@ -28,11 +29,11 @@ export default async function TaskDetailsPage({
   searchParams,
 }: {
   params: Promise<{ taskId: string }>;
-  searchParams: Promise<{ error?: string; submitted?: string }>;
+  searchParams: Promise<{ error?: string; submitted?: string; disputed?: string }>;
 }) {
   const user = await requireRole([Role.WORKER]);
   const { taskId } = await params;
-  const { error, submitted } = await searchParams;
+  const { error, submitted, disputed } = await searchParams;
 
   const task = await getTaskDetails(taskId);
 
@@ -40,8 +41,25 @@ export default async function TaskDetailsPage({
     redirect(`/worker/tasks/${taskId}/lock`);
   }
 
-  const wallet = await prisma.wallet.findUnique({ where: { workerId: user.id } });
+  const [wallet, unread] = await Promise.all([
+    prisma.wallet.findUnique({ where: { workerId: user.id } }),
+    prisma.notification.count({ where: { recipientId: user.id, read: false } }),
+  ]);
   const canSubmit = !task.pendingSubmission && task.unlockStatus === TaskStatus.UNLOCKED;
+  const canDispute = [TaskStatus.IN_PROGRESS, TaskStatus.REJECTED].includes(task.unlockStatus);
+
+  const disputeAction = async (formData: FormData) => {
+    'use server';
+
+    try {
+      await openDispute(undefined, formData);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not open this dispute';
+      redirect(`/worker/tasks/${taskId}?error=${encodeURIComponent(message)}`);
+    }
+
+    redirect(`/worker/tasks/${taskId}?disputed=1`);
+  };
 
   return (
     <PageShell
@@ -51,7 +69,12 @@ export default async function TaskDetailsPage({
             <img alt="TaskFlow Logo" className="h-8 w-auto object-contain" src="/taskflow-logo.svg" />
             <span className="font-headline-sm text-headline-sm text-on-surface tracking-tight font-bold">TaskFlow</span>
           </Link>
-          <HeaderUser name={user.name} balance={wallet ? formatMoney(wallet.balance) : undefined} />
+          <HeaderUser
+            name={user.name}
+            balance={wallet ? formatMoney(wallet.balance) : undefined}
+            notifications={unread}
+            notificationsHref="/worker/notifications"
+          />
         </>
       }
     >
@@ -84,6 +107,13 @@ export default async function TaskDetailsPage({
             )}
           </CardContent>
         </Card>
+
+        {disputed && (
+          <p className="mt-space-md font-body-sm text-body-sm text-tertiary flex items-center gap-1" role="status">
+            <span className="material-symbols-outlined text-[16px]">gavel</span>
+            Dispute filed. The task is frozen until an administrator resolves it.
+          </p>
+        )}
 
         <Card variant="elevated" padding="lg" className="mt-space-lg">
           <CardHeader title="Submission" />
@@ -159,6 +189,37 @@ export default async function TaskDetailsPage({
             )}
           </CardContent>
         </Card>
+
+        {canDispute && (
+          <Card variant="elevated" padding="lg" className="mt-space-lg">
+            <CardHeader
+              title="Something went wrong?"
+              subtitle="If the client rejected work unfairly or stopped responding, open a dispute. An administrator arbitrates it and the escrowed budget is released to whoever they decide."
+            />
+            <CardContent>
+              <form action={disputeAction} className="space-y-space-md">
+                <input type="hidden" name="taskId" value={task.id} />
+                <Textarea
+                  label="What happened?"
+                  name="reason"
+                  required
+                  rows={4}
+                  placeholder="Explain the problem, what you delivered and what you are asking for."
+                />
+                <CardFooter>
+                  <span />
+                  <Button
+                    type="submit"
+                    variant="outlined"
+                    leftIcon={<span className="material-symbols-outlined text-[18px]">gavel</span>}
+                  >
+                    Open dispute
+                  </Button>
+                </CardFooter>
+              </form>
+            </CardContent>
+          </Card>
+        )}
       </div>
     </PageShell>
   );
